@@ -1,0 +1,702 @@
+<!doctype html>
+<html lang="ka">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>SoundGuard PRO — საკლასო ხმაურის მონიტორინგი</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Noto+Sans+Georgian:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    html { font-family: 'Noto Sans Georgian', system-ui, -apple-system, sans-serif; }
+    body { margin: 0; -webkit-tap-highlight-color: transparent; }
+    .tabular-nums { font-variant-numeric: tabular-nums; }
+  </style>
+</head>
+<body class="antialiased">
+  <div id="app"></div>
+
+  <script>
+    const MODES = {
+      EXAM:   { key: 'EXAM',   label: 'გამოცდა',   threshold: 50 },
+      LESSON: { key: 'LESSON', label: 'გაკვეთილი', threshold: 65 },
+      GROUP:  { key: 'GROUP',  label: 'ჯგუფური',   threshold: 75 },
+    };
+
+    const HARDWARE_COMPONENTS = [
+      { name: 'ESP32', role: 'მთავარი მიკროკონტროლერი (Wi-Fi + WebSocket)' },
+      { name: 'KY-038 ხმის სენსორი', role: 'ანალოგური სენსორი (GPIO 34)' },
+      { name: '128x64 OLED ეკრანი', role: 'ლოკალური ეკრანი (I2C)' },
+      { name: 'ღილაკები (Push Buttons)', role: 'ლოკალური მართვა' },
+      { name: 'პოტენციომეტრი', role: 'ზღვრის რეგულირება' },
+      { name: 'PAM8403 გამაძლიერებელი', role: 'აუდიო გამაძლიერებელი მოდული' },
+      { name: '3W 4Ω დინამიკი', role: 'გამომავალი დინამიკი' },
+    ];
+
+    const ESP32_JSON = `// რეჟიმის შეცვლა (Web -> ESP32)
+{ "cmd": "SET_MODE", "mode": "EXAM" }      // EXAM | LESSON | GROUP
+
+// PAM8403 + 3W 4Ω დინამიკის გათიშვა (Web -> ESP32)
+{ "cmd": "SET_MUTE", "muted": true }
+
+// ტელემეტრია (ESP32 -> Web)
+{ "deviceId": "esp32-101", "db": 58.4, "rssi": -54 }`;
+
+    const ESP32_CPP = `#include <WiFi.h>
+#include <WebSocketsServer.h>
+#include <ArduinoJson.h>
+
+WebSocketsServer ws(81);
+const int MIC_PIN      = 34; // KY-038 ხმის სენსორი (AO)
+const int POT_PIN      = 35; // პოტენციომეტრი
+const int BTN_MODE_PIN = 14; // ღილაკი (Push Button)
+const int AMP_IN_PIN   = 25; // PAM8403 აუდიო შესასვლელი -> 3W 4Ω დინამიკი
+const int AMP_SD_PIN   = 26; // PAM8403 Shutdown/Mute (LOW = გათიშული)
+
+int limitDb = 65;
+bool muted = false;
+unsigned long lastSend = 0;
+
+void onWsEvent(uint8_t num, WStype_t type, uint8_t* data, size_t len) {
+  if (type != WStype_TEXT) return;
+  StaticJsonDocument<128> doc;
+  if (deserializeJson(doc, data, len)) return;
+
+  String cmd = doc["cmd"] | "";
+  if (cmd == "SET_MODE") {
+    String m = doc["mode"] | "LESSON";
+    limitDb = (m == "EXAM") ? 50 : (m == "GROUP") ? 75 : 65;
+  } else if (cmd == "SET_MUTE") {
+    muted = doc["muted"] | false;
+    digitalWrite(AMP_SD_PIN, muted ? LOW : HIGH);
+    if (muted) ledcWriteTone(AMP_IN_PIN, 0);
+  }
+}
+
+void setup() {
+  pinMode(BTN_MODE_PIN, INPUT_PULLUP);
+  pinMode(AMP_SD_PIN, OUTPUT);
+  digitalWrite(AMP_SD_PIN, HIGH);
+  ledcAttach(AMP_IN_PIN, 1000, 8);
+
+  WiFi.begin("SCHOOL_WIFI", "PASSWORD");
+  while (WiFi.status() != WL_CONNECTED) delay(300);
+  ws.begin();
+  ws.onEvent(onWsEvent);
+}
+
+void loop() {
+  ws.loop();
+  if (millis() - lastSend < 1000) return;
+  lastSend = millis();
+
+  float db = 20.0 * log10(max(1, analogRead(MIC_PIN))) + 15.0;
+  if (db >= limitDb && !muted) {
+    digitalWrite(AMP_SD_PIN, HIGH);
+    ledcWriteTone(AMP_IN_PIN, 880); // სიგნალი PAM8403 -> 3W 4Ω დინამიკზე
+  } else {
+    ledcWriteTone(AMP_IN_PIN, 0);
+  }
+
+  String out = "{\\"deviceId\\":\\"esp32-101\\",\\"db\\":" + String(db, 1) +
+               ",\\"rssi\\":" + String(WiFi.RSSI()) + "}";
+  ws.broadcastTXT(out);
+}`;
+
+    function readPref(key, fallback) {
+      try { return localStorage.getItem(key) || fallback; } catch { return fallback; }
+    }
+    function writePref(key, val) {
+      try { localStorage.setItem(key, val); } catch {}
+    }
+
+    const now0 = Date.now();
+    const state = {
+      theme: readPref('sg_theme', 'light') === 'dark' ? 'dark' : 'light',
+      layoutMode: readPref('sg_layout', window.innerWidth < 640 ? 'mobile' : 'desktop'),
+      selectedRoomId: 'room-101',
+      demoMode: true,
+      transport: 'DEMO',
+      endpoint: 'ws://esp32.local:81',
+      connectionStatus: 'DEMO',
+      connOpen: false,
+      modalOpen: false,
+      copied: null,
+      ws: null,
+      httpTimer: null,
+      rooms: [
+        { id: 'room-101', name: 'ოთახი 101', deviceId: 'esp32-101', mode: 'LESSON', baseDb: 52, rssi: -54, avgDb: 53.4, peakDb: 67.2, exceedCount: 1 },
+        { id: 'room-204', name: 'ოთახი 204', deviceId: 'esp32-204', mode: 'GROUP', baseDb: 63, rssi: -59, avgDb: 64.1, peakDb: 77.5, exceedCount: 3 },
+        { id: 'room-library', name: 'ბიბლიოთეკა', deviceId: 'esp32-lib', mode: 'EXAM', baseDb: 38, rssi: -49, avgDb: 39.2, peakDb: 48.0, exceedCount: 0 },
+      ].map(s => ({
+        ...s,
+        threshold: MODES[s.mode].threshold,
+        db: s.baseDb,
+        muted: false,
+        inViolation: false,
+        sampleCount: 60,
+        history: Array.from({ length: 45 }, (_, i) => ({
+          ts: now0 - (45 - i) * 1000,
+          db: Number((s.baseDb + Math.sin(i / 3.5 + s.baseDb) * 2.6 + (Math.random() - 0.5) * 2).toFixed(1)),
+        })),
+      })),
+      alerts: [
+        { id: 'a1', time: '11:42', roomId: 'room-204', roomName: 'ოთახი 204', text: 'ხმაურის გადაჭარბება (77 dB)' },
+        { id: 'a2', time: '11:18', roomId: 'room-101', roomName: 'ოთახი 101', text: 'ხმაურის გადაჭარბება (67 dB)' },
+        { id: 'a3', time: '10:55', roomId: 'room-204', roomName: 'ოთახი 204', text: 'ხმაურის გადაჭარბება (76 dB)' },
+      ],
+    };
+
+    const esc = s => String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+    const fmtTime = ts => {
+      const d = new Date(ts);
+      return `${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`;
+    };
+
+    function setTheme(next) {
+      state.theme = next;
+      writePref('sg_theme', next);
+      render();
+    }
+
+    function setLayout(next) {
+      state.layoutMode = next;
+      writePref('sg_layout', next);
+      render();
+    }
+
+    function noiseStatus(db, thr, isDark) {
+      if (db >= thr) return { label: 'ძალიან ხმამაღალია', short: 'ხმამაღალია', helper: 'ხმაური აჭარბებს დაშვებულ ზღვარს', text: isDark ? 'text-red-400' : 'text-red-600', dot: isDark ? 'bg-red-500' : 'bg-red-600', bar: 'bg-red-500', hex: '#DC2626' };
+      if (db >= thr - 8) return { label: 'ხმაური მატულობს', short: 'მატულობს', helper: 'სასურველია ხმას ოდნავ დაუწიოთ', text: isDark ? 'text-amber-400' : 'text-amber-600', dot: 'bg-amber-500', bar: 'bg-amber-500', hex: '#D97706' };
+      return { label: 'მშვიდი გარემოა', short: 'მშვიდია', helper: 'ხმაური ნორმის ფარგლებშია', text: isDark ? 'text-emerald-400' : 'text-emerald-700', dot: isDark ? 'bg-emerald-500' : 'bg-emerald-600', bar: isDark ? 'bg-emerald-500' : 'bg-emerald-600', hex: '#16A34A' };
+    }
+
+    function wifiLabel(r, isDark) {
+      if (r >= -60) return { label: 'კარგი სიგნალი', cls: isDark ? 'text-emerald-400' : 'text-emerald-700' };
+      if (r >= -72) return { label: 'საშუალო სიგნალი', cls: isDark ? 'text-amber-400' : 'text-amber-700' };
+      return { label: 'სუსტი სიგნალი', cls: isDark ? 'text-red-400' : 'text-red-600' };
+    }
+
+    function sendCommand(roomId, payload) {
+      const room = state.rooms.find(r => r.id === roomId);
+      if (!room) return;
+      if (payload.cmd === 'SET_MODE' && MODES[payload.mode]) {
+        room.mode = payload.mode;
+        room.threshold = MODES[payload.mode].threshold;
+      } else if (payload.cmd === 'SET_MUTE') {
+        room.muted = Boolean(payload.muted);
+      }
+      if (state.transport === 'WEBSOCKET' && state.ws && state.ws.readyState === WebSocket.OPEN) {
+        state.ws.send(JSON.stringify(payload));
+      }
+      render();
+    }
+
+    function closeConnections() {
+      if (state.ws) { try { state.ws.close(); } catch {} state.ws = null; }
+      if (state.httpTimer) { clearInterval(state.httpTimer); state.httpTimer = null; }
+    }
+
+    function connectEndpoint(addr) {
+      const target = (addr || state.endpoint).trim();
+      if (!target) return;
+      state.endpoint = target;
+      closeConnections();
+      state.demoMode = false;
+      state.connOpen = false;
+      state.connectionStatus = 'CONNECTING';
+      render();
+
+      if (target.startsWith('http://') || target.startsWith('https://')) {
+        state.transport = 'HTTP';
+        const poll = async () => {
+          try {
+            const res = await fetch(target);
+            const p = await res.json();
+            if (typeof p.db === 'number') {
+              const r = state.rooms.find(x => x.deviceId === p.deviceId) || state.rooms[0];
+              r.db = Number(p.db.toFixed(1));
+              if (typeof p.rssi === 'number') r.rssi = p.rssi;
+              r.history.push({ ts: Date.now(), db: r.db });
+              if (r.history.length > 60) r.history.shift();
+            }
+            state.connectionStatus = 'CONNECTED';
+          } catch {
+            state.connectionStatus = 'ERROR';
+          }
+          render();
+        };
+        poll();
+        state.httpTimer = setInterval(poll, 1200);
+        return;
+      }
+
+      const wsAddr = target.startsWith('ws://') || target.startsWith('wss://') ? target : `ws://${target}`;
+      state.transport = 'WEBSOCKET';
+      try {
+        const ws = new WebSocket(wsAddr);
+        state.ws = ws;
+        ws.onopen = () => { state.connectionStatus = 'CONNECTED'; render(); };
+        ws.onerror = () => { state.connectionStatus = 'ERROR'; render(); };
+        ws.onclose = () => { if (state.connectionStatus !== 'ERROR') state.connectionStatus = 'DISCONNECTED'; render(); };
+        ws.onmessage = (ev) => {
+          try {
+            const p = JSON.parse(ev.data);
+            if (typeof p.db === 'number') {
+              const r = state.rooms.find(x => x.deviceId === p.deviceId) || state.rooms[0];
+              r.db = Number(p.db.toFixed(1));
+              if (typeof p.rssi === 'number') r.rssi = p.rssi;
+              r.history.push({ ts: Date.now(), db: r.db });
+              if (r.history.length > 60) r.history.shift();
+              render();
+            }
+          } catch {}
+        };
+      } catch {
+        state.connectionStatus = 'ERROR';
+        render();
+      }
+    }
+
+    function toggleDemo() {
+      if (state.demoMode) {
+        closeConnections();
+        state.demoMode = false;
+        state.connectionStatus = 'DISCONNECTED';
+      } else {
+        closeConnections();
+        state.demoMode = true;
+        state.transport = 'DEMO';
+        state.connectionStatus = 'DEMO';
+      }
+      render();
+    }
+
+    function renderArchitectureSvg(isDark) {
+      const boxFill = isDark ? '#14161A' : '#FFFFFF';
+      const boxStroke = isDark ? '#2A2C32' : '#D4D3CD';
+      const lineStroke = isDark ? '#3A3D47' : '#CBD5E1';
+      const titleFill = isDark ? '#F4F4F5' : '#18181B';
+      const subFill = isDark ? '#A1A1AA' : '#71717A';
+
+      return `<svg viewBox="0 0 640 190" class="w-full rounded-lg border ${isDark?'border-[#2A2C32] bg-[#111214]':'border-[#E4E3DD] bg-[#F8F7F4]'}">
+        <g stroke="${lineStroke}" stroke-width="1.25">
+          <line x1="178" y1="38" x2="255" y2="82" />
+          <line x1="178" y1="95" x2="255" y2="95" />
+          <line x1="178" y1="152" x2="255" y2="108" />
+          <line x1="385" y1="78" x2="455" y2="45" />
+          <line x1="385" y1="112" x2="455" y2="132" />
+          <line x1="538" y1="132" x2="538" y2="102" />
+        </g>
+        <rect x="20" y="18" width="158" height="40" rx="6" fill="${boxFill}" stroke="${boxStroke}" />
+        <text x="99" y="36" text-anchor="middle" fill="${titleFill}" class="text-[11px] font-medium">KY-038 ხმის სენსორი</text>
+        <text x="99" y="50" text-anchor="middle" fill="${subFill}" class="font-mono text-[9px]">GPIO 34 (AO)</text>
+        <rect x="20" y="75" width="158" height="40" rx="6" fill="${boxFill}" stroke="${boxStroke}" />
+        <text x="99" y="93" text-anchor="middle" fill="${titleFill}" class="text-[11px] font-medium">ღილაკები (Buttons)</text>
+        <text x="99" y="107" text-anchor="middle" fill="${subFill}" class="font-mono text-[9px]">GPIO 14 · რეჟიმი / Mute</text>
+        <rect x="20" y="132" width="158" height="40" rx="6" fill="${boxFill}" stroke="${boxStroke}" />
+        <text x="99" y="150" text-anchor="middle" fill="${titleFill}" class="text-[11px] font-medium">პოტენციომეტრი</text>
+        <text x="99" y="164" text-anchor="middle" fill="${subFill}" class="font-mono text-[9px]">GPIO 35 (ADC)</text>
+        <rect x="255" y="56" width="130" height="78" rx="8" fill="${isDark?'#F4F4F5':'#18181B'}" stroke="${isDark?'#F4F4F5':'#18181B'}" />
+        <text x="320" y="88" text-anchor="middle" fill="${isDark?'#18181B':'#FFFFFF'}" class="font-mono text-[13px] font-semibold">ESP32</text>
+        <text x="320" y="105" text-anchor="middle" fill="${isDark?'#52525B':'#D4D4D8'}" class="text-[10px]">Wi-Fi + WebSocket</text>
+        <text x="320" y="120" text-anchor="middle" fill="${isDark?'#71717A':'#A1A1AA'}" class="text-[9px]">ლოგიკა და ტელემეტრია</text>
+        <rect x="455" y="22" width="165" height="44" rx="6" fill="${boxFill}" stroke="${boxStroke}" />
+        <text x="537" y="42" text-anchor="middle" fill="${titleFill}" class="text-[11px] font-medium">128x64 OLED ეკრანი</text>
+        <text x="537" y="56" text-anchor="middle" fill="${subFill}" class="font-mono text-[9px]">I2C (SDA 21 / SCL 22)</text>
+        <rect x="455" y="114" width="165" height="46" rx="6" fill="${boxFill}" stroke="${boxStroke}" />
+        <text x="537" y="134" text-anchor="middle" fill="${titleFill}" class="text-[11px] font-medium">PAM8403 გამაძლიერებელი</text>
+        <text x="537" y="149" text-anchor="middle" fill="${subFill}" class="font-mono text-[9px]">GPIO 25 (IN) · GPIO 26 (SD)</text>
+        <rect x="455" y="72" width="165" height="32" rx="6" fill="${isDark?'#14261C':'#ECFDF5'}" stroke="#16A34A" stroke-opacity="0.45" />
+        <text x="537" y="92" text-anchor="middle" fill="${isDark?'#86EFAC':'#166534'}" class="text-[11px] font-medium">3W 4Ω დინამიკი</text>
+      </svg>`;
+    }
+
+    function renderChart(room, isDark) {
+      const W = 720, H = 200, pL = 34, pR = 14, pT = 16, pB = 24;
+      const plotW = W - pL - pR, plotH = H - pT - pB;
+      const denom = Math.max(1, room.history.length - 1);
+      const pts = room.history.map((item, i) => ({
+        x: pL + (i / denom) * plotW,
+        y: pT + (1 - (Math.max(20, Math.min(100, item.db)) - 20) / 80) * plotH,
+        db: item.db,
+      }));
+      const path = pts.map((p, i) => `${i===0?'M':'L'} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(' ');
+      const thrY = pT + (1 - (Math.max(20, Math.min(100, room.threshold)) - 20) / 80) * plotH;
+      const last = pts[pts.length - 1];
+      const lst = noiseStatus(last.db, room.threshold, isDark);
+      const gridStroke = isDark ? '#2A2C32' : '#E4E3DD';
+      const lineStroke = isDark ? '#E4E4E7' : '#18181B';
+      const dotOutline = isDark ? '#191B1F' : '#FFFFFF';
+
+      return `<svg viewBox="0 0 ${W} ${H}" class="h-[170px] sm:h-[195px] w-full select-none">
+        ${[30,50,70,90].map(t => {
+          const y = pT + (1 - (t - 20) / 80) * plotH;
+          return `<line x1="${pL}" y1="${y}" x2="${pL+plotW}" y2="${y}" stroke="${gridStroke}" stroke-width="1"/>
+                  <text x="${pL-8}" y="${y+4}" text-anchor="end" fill="#71717A" class="font-mono text-[11px]">${t}</text>`;
+        }).join('')}
+        <line x1="${pL}" y1="${thrY}" x2="${pL+plotW}" y2="${thrY}" stroke="#DC2626" stroke-width="1.25" stroke-dasharray="5 4"/>
+        <text x="${pL+plotW}" y="${thrY-6}" text-anchor="end" fill="${isDark?'#F87171':'#DC2626'}" class="font-mono text-[11px]">ზღვარი: ${room.threshold} dB</text>
+        <path d="${path}" fill="none" stroke="${lineStroke}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+        <circle cx="${last.x}" cy="${last.y}" r="4.5" fill="${lst.hex}" stroke="${dotOutline}" stroke-width="1.5"/>
+        <text x="${pL}" y="${H-6}" fill="#71717A" class="font-mono text-[11px]">-60 წმ</text>
+        <text x="${pL+plotW}" y="${H-6}" text-anchor="end" fill="#71717A" class="font-mono text-[11px]">ახლა</text>
+      </svg>`;
+    }
+
+    function render() {
+      const isDark = state.theme === 'dark';
+      const isMob = state.layoutMode === 'mobile';
+      document.documentElement.style.colorScheme = isDark ? 'dark' : 'light';
+      document.body.className = `min-h-[100dvh] pb-[env(safe-area-inset-bottom,0px)] pt-[env(safe-area-inset-top,0px)] antialiased transition-colors ${isDark ? 'bg-[#111214] text-zinc-100' : 'bg-[#F4F3EF] text-[#18181B]'}`;
+
+      const room = state.rooms.find(r => r.id === state.selectedRoomId) || state.rooms[0];
+      const st = noiseStatus(room.db, room.threshold, isDark);
+      const wf = wifiLabel(room.rssi, isDark);
+      const connMap = {
+        DEMO: { text: 'დემო რეჟიმი', dot: 'bg-emerald-600' },
+        CONNECTED: { text: 'ESP32 ჩართულია', dot: 'bg-emerald-600' },
+        CONNECTING: { text: 'მიერთება...', dot: 'bg-amber-500' },
+        ERROR: { text: 'ვერ დაუკავშირდა', dot: 'bg-red-600' },
+        DISCONNECTED: { text: 'გათიშულია', dot: 'bg-zinc-400' },
+      }[state.connectionStatus];
+
+      const cardCls = isDark ? 'border-[#2A2C32] bg-[#191B1F]' : 'border-[#E4E3DD] bg-white';
+      const wellCls = isDark ? 'border-[#2A2C32] bg-[#14161A]' : 'border-[#E4E3DD] bg-[#F8F7F4]';
+      const boxCls  = isDark ? 'border-[#2A2C32] bg-[#14161A] text-zinc-200 hover:bg-[#22252B]' : 'border-[#E4E3DD] bg-[#F8F7F4] text-zinc-800 hover:bg-[#EFEEE9]';
+      const muted   = isDark ? 'text-zinc-400' : 'text-zinc-500';
+      const activeSeg = isDark ? 'bg-zinc-100 text-zinc-900' : 'bg-zinc-900 text-white';
+      const idleSeg   = isDark ? 'text-zinc-400 hover:text-zinc-200' : 'text-zinc-600 hover:text-zinc-900';
+
+      const meterPct = Math.min(100, Math.max(3, ((room.db - 20) / 80) * 100));
+      const limitPct = Math.min(100, Math.max(0, ((room.threshold - 20) / 80) * 100));
+      const roomAlerts = state.alerts.filter(a => a.roomId === room.id).slice(0, 6);
+      const displayAlerts = roomAlerts.length > 0 ? roomAlerts : state.alerts.slice(0, 5);
+
+      document.getElementById('app').innerHTML = `
+        <header class="border-b ${isDark ? 'border-[#2A2C32] bg-[#191B1F]' : 'border-[#E4E3DD] bg-white'}">
+          <div class="mx-auto py-3 ${isMob ? 'max-w-[430px] space-y-2.5 px-3' : 'flex max-w-5xl flex-wrap items-center justify-between gap-2.5 px-4 sm:px-6'}">
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex items-center gap-2.5">
+                <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border ${isDark ? 'border-[#2A2C32] bg-[#14161A] text-zinc-100' : 'border-[#E4E3DD] bg-[#F8F7F4] text-zinc-900'}">
+                  <svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
+                </div>
+                <div>
+                  <h1 class="text-sm font-semibold tracking-tight sm:text-base">SoundGuard PRO</h1>
+                  <div class="flex items-center gap-1.5 text-[11px] ${muted}">
+                    <span class="h-2 w-2 rounded-full ${connMap.dot}"></span>
+                    <span>${connMap.text}</span>
+                  </div>
+                </div>
+              </div>
+
+              ${isMob ? `
+                <div class="flex items-center gap-1.5">
+                  <button onclick="setTheme('${isDark?'light':'dark'}')" class="inline-flex h-10 w-10 items-center justify-center rounded-lg border ${boxCls}" aria-label="თეთრი / შავი">
+                    ${isDark
+                      ? `<svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32l1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>`
+                      : `<svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>`
+                    }
+                  </button>
+                  <button onclick="setLayout('desktop')" class="inline-flex h-10 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium ${boxCls}" title="კომპიუტერის ხედი">
+                    <svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/></svg>
+                    <span>PC</span>
+                  </button>
+                </div>
+              ` : ''}
+            </div>
+
+            <div class="relative flex flex-wrap items-center gap-1.5 ${isMob ? 'grid grid-cols-3' : ''}">
+              ${!isMob ? `
+                <div class="inline-flex items-center rounded-lg border p-0.5 ${isDark ? 'border-[#2A2C32] bg-[#14161A]' : 'border-[#E4E3DD] bg-[#F8F7F4]'}">
+                  <button onclick="setTheme('light')" class="inline-flex items-center gap-1 rounded-md px-2 py-1.5 text-xs font-medium ${!isDark ? activeSeg : idleSeg}">
+                    <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32l1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+                    <span>თეთრი</span>
+                  </button>
+                  <button onclick="setTheme('dark')" class="inline-flex items-center gap-1 rounded-md px-2 py-1.5 text-xs font-medium ${isDark ? activeSeg : idleSeg}">
+                    <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+                    <span>შავი</span>
+                  </button>
+                </div>
+
+                <div class="inline-flex items-center rounded-lg border p-0.5 ${isDark ? 'border-[#2A2C32] bg-[#14161A]' : 'border-[#E4E3DD] bg-[#F8F7F4]'}">
+                  <button onclick="setLayout('desktop')" class="inline-flex items-center gap-1 rounded-md px-2 py-1.5 text-xs font-medium ${activeSeg}">
+                    <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/></svg>
+                    <span>კომპიუტერი</span>
+                  </button>
+                  <button onclick="setLayout('mobile')" class="inline-flex items-center gap-1 rounded-md px-2 py-1.5 text-xs font-medium ${idleSeg}">
+                    <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><rect width="14" height="20" x="5" y="2" rx="2"/><path d="M12 18h.01"/></svg>
+                    <span>ტელეფონი</span>
+                  </button>
+                </div>
+              ` : ''}
+
+              <button onclick="toggleDemo()" class="inline-flex items-center justify-center rounded-lg border font-medium ${isMob ? 'min-h-[42px] text-xs' : 'px-3 py-1.5 text-xs'} ${state.demoMode ? activeSeg : boxCls}">დემო</button>
+              <button onclick="state.connOpen=!state.connOpen; render();" class="inline-flex items-center justify-center rounded-lg border font-medium ${isMob ? 'min-h-[42px] text-xs' : 'px-3 py-1.5 text-xs'} ${boxCls}">ESP32</button>
+              <button onclick="state.modalOpen=true; render();" class="inline-flex items-center justify-center rounded-lg border font-medium ${isMob ? 'min-h-[42px] text-xs' : 'px-3 py-1.5 text-xs'} ${boxCls}">კოდი</button>
+
+              ${state.connOpen ? `
+              <div class="absolute right-0 top-12 z-40 rounded-xl border p-4 shadow-lg ${isMob ? 'left-0 w-full' : 'w-80'} ${cardCls}">
+                <div class="mb-1.5 text-xs font-semibold">ESP32-თან დაკავშირება</div>
+                <p class="mb-3 text-xs ${muted}">ჩაწერეთ WebSocket ან HTTP მისამართი:</p>
+                <form onsubmit="event.preventDefault(); connectEndpoint(document.getElementById('epInput').value);" class="space-y-2.5">
+                  <input id="epInput" type="text" value="${esc(state.endpoint)}" oninput="state.endpoint=this.value" placeholder="ws://esp32.local:81 ან http://..." class="w-full rounded-lg border px-3 py-2.5 font-mono text-base sm:text-xs focus:outline-none ${isDark?'border-[#2A2C32] bg-[#111214] text-zinc-100':'border-[#D4D3CD] bg-[#F8F7F4] text-zinc-900'}"/>
+                  <div class="flex justify-end gap-2">
+                    <button type="button" onclick="state.connOpen=false; render();" class="min-h-[40px] rounded-lg border px-3.5 text-xs font-medium ${boxCls}">დახურვა</button>
+                    <button type="submit" class="min-h-[40px] rounded-lg px-4 text-xs font-medium ${activeSeg}">დაკავშირება</button>
+                  </div>
+                </form>
+              </div>` : ''}
+            </div>
+          </div>
+        </header>
+
+        <main class="mx-auto transition-all ${isMob ? 'max-w-[430px] space-y-3.5 px-3 py-3.5' : 'max-w-5xl space-y-5 px-4 py-6 sm:px-6'}">
+          ${isMob ? `
+            <!-- Quick Horizontal Room Pills for Phone -->
+            <div class="flex gap-2 overflow-x-auto pb-1">
+              ${state.rooms.map(r => {
+                const act = r.id === state.selectedRoomId;
+                const s = noiseStatus(r.db, r.threshold, isDark);
+                return `<button onclick="state.selectedRoomId='${r.id}'; render();" class="inline-flex min-h-[44px] shrink-0 items-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-semibold ${act ? activeSeg : cardCls}">
+                  <span class="h-2 w-2 rounded-full ${s.dot}"></span>
+                  <span>${r.name}</span>
+                  <span class="tabular-nums opacity-75">${Math.round(r.db)} dB</span>
+                </button>`;
+              }).join('')}
+            </div>
+          ` : ''}
+
+          <!-- Main Noise Display -->
+          <section class="rounded-xl border ${cardCls} ${isMob ? 'p-4' : 'p-5 sm:p-6'}">
+            <div class="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 class="font-semibold ${isMob ? 'text-lg' : 'text-xl'}">${room.name}</h2>
+                <p class="mt-0.5 text-xs ${muted}"><span class="${wf.cls}">${wf.label}</span> (${room.rssi} dBm)</p>
+              </div>
+
+              <button onclick="sendCommand('${room.id}',{cmd:'SET_MUTE',muted:${!room.muted}})" class="min-h-[48px] rounded-lg border font-medium ${isMob ? 'w-full px-4 text-sm' : 'px-4 py-2.5 text-sm'} ${room.muted ? (isDark?'border-amber-500/40 bg-amber-500/15 text-amber-300':'border-amber-300 bg-amber-50 text-amber-900') : boxCls}">
+                ${room.muted ? 'დინამიკი გათიშულია · ჩართვა' : 'ხმის გათიშვა (Mute)'}
+              </button>
+            </div>
+
+            <div class="my-4 sm:my-5 rounded-xl border ${wellCls} ${isMob ? 'p-4' : 'p-5 sm:p-6'}">
+              <div class="flex gap-3 ${isMob ? 'flex-col items-center text-center' : 'flex-col sm:flex-row sm:items-end sm:justify-between'}">
+                <div>
+                  <div class="flex items-center gap-2.5 ${isMob ? 'justify-center' : ''}">
+                    <span class="h-3 w-3 rounded-full ${st.dot}"></span>
+                    <span class="text-lg font-semibold sm:text-xl ${st.text}">${st.label}</span>
+                  </div>
+                  <p class="mt-1 text-sm ${isDark ? 'text-zinc-400' : 'text-zinc-600'}">${st.helper}</p>
+                </div>
+                <div class="flex items-baseline gap-1.5">
+                  <span class="tabular-nums text-5xl font-bold tracking-tight sm:text-6xl">${Math.round(room.db)}</span>
+                  <span class="text-lg font-medium ${muted}">dB</span>
+                </div>
+              </div>
+
+              <div class="mt-5">
+                <div class="relative h-4 w-full overflow-hidden rounded-full ${isDark ? 'bg-[#262930]' : 'bg-[#E5E4DF]'}">
+                  <div class="h-full rounded-full transition-all duration-300 ${st.bar}" style="width:${meterPct}%"></div>
+                  <div class="absolute top-0 bottom-0 w-0.5 ${isDark ? 'bg-white' : 'bg-zinc-900'}" style="left:${limitPct}%"></div>
+                </div>
+                <div class="mt-2 flex items-center justify-between text-xs ${muted}">
+                  <span>ჩუმი</span>
+                  <span class="font-medium ${isDark ? 'text-zinc-200' : 'text-zinc-800'}">ზღვარი: ${room.threshold} dB</span>
+                  <span>ხმამაღალი</span>
+                </div>
+              </div>
+            </div>
+
+            <div>
+              <div class="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                <span class="text-xs font-medium ${muted}">აირჩიეთ რეჟიმი</span>
+                ${room.muted ? `<span class="text-xs font-medium ${isDark?'text-amber-400':'text-amber-700'}">დინამიკი გაჩუმებულია — ეკრანზე ჩვენება გრძელდება</span>` : ''}
+              </div>
+              <div class="grid gap-2.5 ${isMob ? 'grid-cols-1' : 'grid-cols-1 sm:grid-cols-3'}">
+                ${Object.values(MODES).map(m => {
+                  const act = room.mode === m.key;
+                  return `<button onclick="sendCommand('${room.id}',{cmd:'SET_MODE',mode:'${m.key}'})" class="flex min-h-[48px] items-center justify-between rounded-lg border px-4 py-3 text-left ${act ? (isDark?'border-zinc-100 bg-zinc-100 text-zinc-900':'border-zinc-900 bg-zinc-900 text-white') : boxCls}">
+                    <span class="text-sm font-semibold">${m.label}</span>
+                    <span class="font-mono text-xs ${act ? (isDark?'text-zinc-600':'text-zinc-300') : muted}">${m.threshold} dB</span>
+                  </button>`;
+                }).join('')}
+              </div>
+            </div>
+          </section>
+
+          ${!isMob ? `
+            <!-- Desktop Classrooms Switcher -->
+            <section class="space-y-2.5">
+              <div class="flex items-center justify-between">
+                <h2 class="text-sm font-semibold">აუდიტორიები</h2>
+                <span class="text-xs ${muted}">აირჩიეთ ოთახი</span>
+              </div>
+              <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                ${state.rooms.map(r => {
+                  const sel = r.id === state.selectedRoomId;
+                  const s = noiseStatus(r.db, r.threshold, isDark);
+                  const rCls = isDark
+                    ? (sel ? 'border-zinc-200 bg-[#1F2228]' : 'border-[#2A2C32] bg-[#191B1F] hover:border-zinc-600')
+                    : (sel ? 'border-zinc-900 bg-white ring-1 ring-zinc-900' : 'border-[#E4E3DD] bg-white hover:border-zinc-400');
+                  return `<button onclick="state.selectedRoomId='${r.id}'; render();" class="flex items-center justify-between rounded-xl border p-4 text-left ${rCls}">
+                    <div>
+                      <div class="flex items-center gap-2">
+                        <span class="h-2.5 w-2.5 rounded-full ${s.dot}"></span>
+                        <h3 class="text-sm font-semibold">${r.name}</h3>
+                      </div>
+                      <div class="mt-1 text-xs ${muted}">${MODES[r.mode].label}${r.muted ? ' · გათიშული' : ''}</div>
+                    </div>
+                    <div class="text-right">
+                      <div class="tabular-nums text-2xl font-bold">${Math.round(r.db)}<span class="ml-0.5 text-xs font-normal ${muted}"> dB</span></div>
+                      <div class="text-[11px] font-medium ${s.text}">${s.short}</div>
+                    </div>
+                  </button>`;
+                }).join('')}
+              </div>
+            </section>
+          ` : ''}
+
+          <!-- Stats & Chart -->
+          <section class="space-y-3.5">
+            <div class="grid grid-cols-3 ${isMob ? 'gap-2' : 'gap-3'}">
+              <div class="rounded-xl border ${cardCls} ${isMob ? 'p-3 text-center' : 'p-4'}">
+                <div class="text-[11px] sm:text-xs ${muted}">${isMob ? 'საშუალო' : 'საშუალო დღეს'}</div>
+                <div class="mt-1 tabular-nums font-semibold ${isMob ? 'text-lg' : 'text-2xl'}">${Math.round(room.avgDb)}<span class="ml-0.5 text-[11px] font-normal ${muted}"> dB</span></div>
+              </div>
+              <div class="rounded-xl border ${cardCls} ${isMob ? 'p-3 text-center' : 'p-4'}">
+                <div class="text-[11px] sm:text-xs ${muted}">${isMob ? 'პიკი' : 'ყველაზე მაღალი'}</div>
+                <div class="mt-1 tabular-nums font-semibold ${isMob ? 'text-lg' : 'text-2xl'} ${room.peakDb>=room.threshold?(isDark?'text-red-400':'text-red-600'):''}">${Math.round(room.peakDb)}<span class="ml-0.5 text-[11px] font-normal ${muted}"> dB</span></div>
+              </div>
+              <div class="rounded-xl border ${cardCls} ${isMob ? 'p-3 text-center' : 'p-4'}">
+                <div class="text-[11px] sm:text-xs ${muted}">${isMob ? 'დარღვევა' : 'ზღვრის გადაჭარბება'}</div>
+                <div class="mt-1 tabular-nums font-semibold ${isMob ? 'text-lg' : 'text-2xl'}">${room.exceedCount}<span class="ml-0.5 text-[11px] font-normal ${muted}"> ჯერ</span></div>
+              </div>
+            </div>
+
+            <div class="grid gap-3.5 ${isMob ? 'grid-cols-1' : 'grid-cols-1 lg:grid-cols-12'}">
+              <div class="rounded-xl border p-4 sm:p-5 ${cardCls} ${isMob ? '' : 'lg:col-span-8'}">
+                <div class="mb-2.5 flex items-center justify-between">
+                  <h3 class="text-sm font-semibold">ხმაურის გრაფიკი — ${room.name}</h3>
+                  <span class="text-xs ${muted}">60 წმ</span>
+                </div>
+                ${renderChart(room, isDark)}
+              </div>
+
+              <div class="rounded-xl border p-4 sm:p-5 ${cardCls} ${isMob ? '' : 'lg:col-span-4'}">
+                <h3 class="mb-3 text-sm font-semibold">ბოლო შეტყობინებები</h3>
+                <ul class="space-y-2">
+                  ${displayAlerts.map(a => `
+                    <li class="rounded-lg border px-3 py-2.5 text-xs ${wellCls}">
+                      <div class="font-medium">${esc(a.text)}</div>
+                      <div class="mt-0.5 text-[11px] ${muted}">${a.time} · ${a.roomName}</div>
+                    </li>
+                  `).join('')}
+                </ul>
+              </div>
+            </div>
+          </section>
+        </main>
+
+        ${state.modalOpen ? `
+        <div class="fixed inset-0 z-50 flex justify-center bg-black/45 ${isMob ? 'items-end p-0' : 'items-center p-4'}" onclick="state.modalOpen=false; render();">
+          <div class="flex w-full flex-col overflow-hidden border shadow-xl ${cardCls} ${isMob ? 'max-h-[92dvh] rounded-t-2xl' : 'max-h-[90dvh] max-w-2xl rounded-xl'}" onclick="event.stopPropagation();">
+            <div class="flex items-center justify-between border-b px-4 py-3.5 sm:px-5 ${isDark?'border-[#2A2C32]':'border-[#E4E3DD]'}">
+              <div>
+                <h2 class="text-sm font-semibold">ESP32 არქიტექტურა და კოდი</h2>
+                <p class="text-xs ${muted}">ESP32, KY-038, 128x64 OLED, ღილაკები, პოტენციომეტრი, PAM8403 და 3W 4Ω დინამიკი</p>
+              </div>
+              <button onclick="state.modalOpen=false; render();" class="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border text-sm ${wellCls}">✕</button>
+            </div>
+            <div class="space-y-4 overflow-y-auto p-4 sm:p-5">
+              <div class="space-y-2">
+                <span class="text-xs font-semibold">აპარატურული არქიტექტურა</span>
+                ${renderArchitectureSvg(isDark)}
+                <div class="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                  ${HARDWARE_COMPONENTS.map(c => `<div class="flex items-center justify-between gap-2 rounded-md border px-2.5 py-2 text-[11px] ${wellCls}"><span class="font-medium">${c.name}</span><span class="text-right ${muted}">${c.role}</span></div>`).join('')}
+                </div>
+              </div>
+              <div>
+                <div class="mb-1.5 flex items-center justify-between">
+                  <span class="text-xs font-semibold">JSON შეტყობინებები (mode და mute)</span>
+                  <button onclick="copySnippet('json', ESP32_JSON)" class="min-h-[36px] rounded-md border px-3 text-xs font-medium ${wellCls}">${state.copied==='json'?'დაკოპირდა':'კოპირება'}</button>
+                </div>
+                <pre class="overflow-x-auto rounded-lg border p-3 font-mono text-xs ${wellCls}">${esc(ESP32_JSON)}</pre>
+              </div>
+              <div>
+                <div class="mb-1.5 flex items-center justify-between">
+                  <span class="text-xs font-semibold">ESP32 WebSocket კოდი (PAM8403 + 3W 4Ω)</span>
+                  <button onclick="copySnippet('cpp', ESP32_CPP)" class="min-h-[36px] rounded-md border px-3 text-xs font-medium ${wellCls}">${state.copied==='cpp'?'დაკოპირდა':'კოპირება'}</button>
+                </div>
+                <pre class="max-h-72 overflow-auto rounded-lg border p-3 font-mono text-xs ${wellCls}">${esc(ESP32_CPP)}</pre>
+              </div>
+            </div>
+          </div>
+        </div>` : ''}
+      `;
+    }
+
+    function copySnippet(key, text) {
+      const done = () => {
+        state.copied = key;
+        render();
+        setTimeout(() => { state.copied = null; render(); }, 1500);
+      };
+      const fallbackCopy = () => {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        try { document.execCommand('copy'); } catch {}
+        document.body.removeChild(ta);
+        done();
+      };
+      if (navigator.clipboard && window.isSecureContext) {
+        navigator.clipboard.writeText(text).then(done).catch(fallbackCopy);
+      } else {
+        fallbackCopy();
+      }
+    }
+
+    setInterval(() => {
+      if (!state.demoMode) return;
+      const now = Date.now();
+      state.rooms.forEach(room => {
+        const wave = Math.sin(now / 4000 + room.baseDb) * 3.5;
+        const jitter = (Math.random() - 0.5) * 4.2;
+        const spike = Math.random() < 0.04 ? 10 + Math.random() * 8 : 0;
+        room.db = Number(Math.max(26, Math.min(96, room.baseDb + wave + jitter + spike)).toFixed(1));
+        room.rssi = Math.max(-84, Math.min(-42, room.rssi + Math.round((Math.random() - 0.5) * 2)));
+        room.history.push({ ts: now, db: room.db });
+        if (room.history.length > 60) room.history.shift();
+        room.sampleCount += 1;
+        room.avgDb = Number(((room.avgDb * (room.sampleCount - 1) + room.db) / room.sampleCount).toFixed(1));
+        room.peakDb = Math.max(room.peakDb, room.db);
+        const exc = room.db >= room.threshold;
+        if (exc && !room.inViolation) {
+          room.exceedCount += 1;
+          state.alerts.unshift({
+            id: 'a-' + now,
+            time: fmtTime(now),
+            roomId: room.id,
+            roomName: room.name,
+            text: `ხმაურის გადაჭარბება (${Math.round(room.db)} dB)`,
+          });
+          if (state.alerts.length > 30) state.alerts.length = 30;
+        }
+        room.inViolation = exc;
+      });
+      const hasSelection = Boolean(window.getSelection && window.getSelection().toString());
+      if (document.activeElement?.tagName !== 'INPUT' && !state.connOpen && !state.modalOpen && !hasSelection) {
+        render();
+      }
+    }, 1000);
+
+    render();
+  </script>
+</body>
+</html>
